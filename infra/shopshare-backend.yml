@@ -39,7 +39,11 @@ Resources:
             AllowedMethods: [POST, PUT]
             # Fix #3: Restrict S3 CORS to specific domains, not wildcard
             AllowedOrigins:
+              - 'https://shopshare.websaleem.com'
+              - 'https://dev.shopshare.websaleem.com'
               - 'https://dev.websaleem.com'
+              - 'http://localhost:3000'
+              - 'http://localhost:8081'
             MaxAge: 300
 
   # ───────── DynamoDB State Table ─────────
@@ -182,6 +186,7 @@ Resources:
           # L-1: Pass USER_POOL_ID so Lambda has no hardcoded fallback
           USER_POOL_ID: !Ref ShopShareUserPool
           SES_FROM_EMAIL: !Ref SesFromEmail
+          ALLOWED_ORIGINS_EXTRA: 'https://shopshare.websaleem.com,https://dev.shopshare.websaleem.com,http://localhost:3000,http://localhost:8081'
       Code:
         ZipFile: |
           # placeholder; use aws cloudformation package or update-function-code to upload real code
@@ -197,7 +202,11 @@ Resources:
       CorsConfiguration:
         # Fix #4: Restrict API Gateway CORS to specific domains, not wildcard
         AllowOrigins:
+          - 'https://shopshare.websaleem.com'
+          - 'https://dev.shopshare.websaleem.com'
           - 'https://dev.websaleem.com'
+          - 'http://localhost:3000'
+          - 'http://localhost:8081'
         AllowMethods:
           - 'OPTIONS'
           - 'GET'
