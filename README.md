@@ -1,4 +1,4 @@
-***REMOVED***
+# ShopShare
 
 A serverless web app for splitting shopping/restaurant expenses across multiple people. Items can be added manually or extracted from a photo/PDF of a receipt using an AWS GenAI pipeline (Textract + Bedrock). The app then prorates a subtotal, optional service tax, and discount across the people the items are assigned to.
 
