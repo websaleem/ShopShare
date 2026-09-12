@@ -480,8 +480,12 @@ def _handle_extract_status(event):
     try:
         owner_resp = _dynamodb.Table(STATE_TABLE_NAME).get_item(Key={"userId": f"job#{job_id}"})
         owner_item = owner_resp.get("Item", {})
-        if owner_item and owner_item.get("owner") != user_id:
-            logger.warning("[STATUS] Job ownership mismatch: user=%s jobId=%s", user_id, job_id)
+        # A MISSING ownership record is not a pass. The record is written when
+        # the job starts, but that write is best-effort — and treating "absent"
+        # as "allowed" let any authenticated user poll any Textract jobId and
+        # read someone else's receipt text.
+        if not owner_item or owner_item.get("owner") != user_id:
+            logger.warning("[STATUS] Job ownership not confirmed: user=%s jobId=%s", user_id, job_id)
             return _resp(403, {"error": "Access denied"})
     except Exception:
         # Fix #4: Fail closed — deny access if ownership cannot be verified

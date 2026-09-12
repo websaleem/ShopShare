@@ -55,7 +55,11 @@
         "bedrock:InvokeModel",
         "bedrock:InvokeModelWithResponseStream"
       ],
-      "Resource": "*"
+      "Resource": [
+        "arn:aws:bedrock:*::foundation-model/${BEDROCK_MODEL_ID}",
+        "arn:aws:bedrock:*:*:inference-profile/${BEDROCK_MODEL_ID}",
+        "arn:aws:bedrock:*::foundation-model/amazon.nova-*"
+      ]
     },
     {
       "Sid": "CognitoAuth",
@@ -72,7 +76,7 @@
         "ses:SendEmail",
         "ses:SendRawEmail"
       ],
-      "Resource": "*"
+      "Resource": "arn:aws:ses:*:*:identity/${SES_FROM_EMAIL}"
     }
   ]
 }

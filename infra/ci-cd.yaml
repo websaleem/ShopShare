@@ -205,6 +205,10 @@ Resources:
             Value: '20'
           - Name: JAVA_VERSION
             Value: '17'
+          # The buildspec resolves prod vs dev from this. CODEBUILD_SOURCE_VERSION,
+          # which it used to read, is an S3 artifact ARN under CodePipeline.
+          - Name: BRANCH_NAME
+            Value: !Ref BranchName
           - Name: WEB_BUCKET_NAME
             Value: !Ref WebBucketName
           - Name: CLOUDFRONT_DIST_ID
@@ -228,6 +232,8 @@ Resources:
         EnvironmentVariables:
           - Name: NODE_VERSION
             Value: '20'
+          - Name: BRANCH_NAME
+            Value: !Ref BranchName
       Source:
         Type: CODEPIPELINE
         BuildSpec: buildspec-mobile.yml

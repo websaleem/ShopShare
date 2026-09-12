@@ -20,19 +20,32 @@ phases:
       - echo "Validation passed."
       - echo "Detecting branch and configuring deployment environment..."
       - |
-        if [ "$CODEBUILD_SOURCE_VERSION" = "main" ] || [ "$CODEBUILD_SOURCE_VERSION" = "refs/heads/main" ]; then
-          echo "=== Configuring for PRODUCTION (main branch) ==="
-          echo "export SSM_PREFIX=/shopshare/prod" > .env.deploy
-          echo "export TARGET_BUCKET=shopshare.websaleem.com" >> .env.deploy
-          echo "export STACK_NAME_RESOLVED=${STACK_NAME}" >> .env.deploy
-          echo "export CF_DIST_ID=\$(aws ssm get-parameter --name /shopshare/prod/cloudfront-dist-id --query 'Parameter.Value' --output text 2>/dev/null || echo \"\$CLOUDFRONT_DIST_ID\")" >> .env.deploy
-        else
-          echo "=== Configuring for DEVELOPMENT (dev branch) ==="
-          echo "export SSM_PREFIX=/shopshare/dev" > .env.deploy
-          echo "export TARGET_BUCKET=dev.shopshare.websaleem.com" >> .env.deploy
-          echo "export STACK_NAME_RESOLVED=${STACK_NAME}-dev" >> .env.deploy
-          echo "export CF_DIST_ID=\$(aws ssm get-parameter --name /shopshare/dev/cloudfront-dist-id --query 'Parameter.Value' --output text 2>/dev/null || echo \"\$CLOUDFRONT_DIST_ID\")" >> .env.deploy
-        fi
+        # BRANCH_NAME comes from the pipeline (infra/ci-cd.yaml). Under
+        # CodePipeline, CODEBUILD_SOURCE_VERSION is an S3 artifact ARN and never
+        # a branch name, so the test this replaces matched nothing and EVERY
+        # build — the production pipeline included — deployed the dev stack to
+        # dev.shopshare.websaleem.com. An unknown branch now stops the build
+        # rather than silently picking an environment.
+        case "${BRANCH_NAME:-}" in
+          main|refs/heads/main)
+            echo "=== Configuring for PRODUCTION (branch: $BRANCH_NAME) ==="
+            echo "export SSM_PREFIX=/shopshare/prod" > .env.deploy
+            echo "export TARGET_BUCKET=shopshare.websaleem.com" >> .env.deploy
+            echo "export STACK_NAME_RESOLVED=${STACK_NAME}" >> .env.deploy
+            echo "export CF_DIST_ID=\$(aws ssm get-parameter --name /shopshare/prod/cloudfront-dist-id --query 'Parameter.Value' --output text 2>/dev/null || echo \"\$CLOUDFRONT_DIST_ID\")" >> .env.deploy
+            ;;
+          "")
+            echo "FATAL: BRANCH_NAME is not set; refusing to guess the deployment environment"
+            exit 1
+            ;;
+          *)
+            echo "=== Configuring for DEVELOPMENT (branch: $BRANCH_NAME) ==="
+            echo "export SSM_PREFIX=/shopshare/dev" > .env.deploy
+            echo "export TARGET_BUCKET=dev.shopshare.websaleem.com" >> .env.deploy
+            echo "export STACK_NAME_RESOLVED=${STACK_NAME}-dev" >> .env.deploy
+            echo "export CF_DIST_ID=\$(aws ssm get-parameter --name /shopshare/dev/cloudfront-dist-id --query 'Parameter.Value' --output text 2>/dev/null || echo \"\$CLOUDFRONT_DIST_ID\")" >> .env.deploy
+            ;;
+        esac
         cat .env.deploy
 
   build:
