@@ -1,313 +1,144 @@
 # Deploying ShopShare to AWS
 
-This is the runbook for the Option-A architecture: a static frontend on **S3 + CloudFront**, plus a **Lambda** (with a Function URL) for AI extraction (Textract + Bedrock). The expected cost at portfolio traffic is **$0–1/month** — well within the AWS Lambda and CloudFront free tiers.
+The backend is one CloudFormation stack, `infra/shopshare-backend.yml`. The website is static files on S3 behind CloudFront. A CodePipeline (`infra/ci-cd.yaml`) deploys both on every push; the same steps can be run by hand.
 
 ```
-                  CloudFront (websaleem.com)
-                           │
-        ┌──────────────────┴────────────────────┐
-        ▼                                       ▼
- /shopshare/*                       /shopshare/api/*
-        │                                       │
-        ▼                                       ▼
-     S3 bucket                          Lambda Function URL
-     (static HTML/CSS/JS)               (Python 3.12)
-                  │
-                  ▼
-                  Textract + Bedrock
-                (S3 -> Textract -> Bedrock)
+   CloudFront ──► S3 site bucket            (shopshare.websaleem.com)
+                  index.html, app.js, config.js
+
+   Browser / app ──► API Gateway HTTP API ── JWT authorizer (Cognito)
+                              │
+                              ▼
+                     Lambda shopshare-extract-<stack>   (Python 3.12)
+                              │
+          ┌──────────┬────────┴───────┬───────────┬─────────┐
+          ▼          ▼                ▼           ▼         ▼
+      DynamoDB   S3 uploads        Textract    Bedrock     SES
+      (state)    (3-day expiry)    (OCR)       (parsing)   (share emails)
 ```
 
-You need:
-- An AWS account with permission to create S3 buckets, Lambda functions, and edit your existing CloudFront distribution.
-- The AWS CLI configured (`aws configure`) — all commands below assume `us-east-1`; substitute your region.
-- The existing CloudFront distribution that serves `websaleem.com` (`DIST_ID` below).
+## What the stack creates
 
-Substitute these placeholders before running anything:
+| Resource | Notes |
+| --- | --- |
+| Lambda `shopshare-extract-<stack>` | Python 3.12, 512 MB, 120 s timeout, handler `extract.lambda_handler` |
+| API Gateway HTTP API | One `$default` route to the Lambda, protected by a Cognito JWT authorizer. CORS allows only `https://shopshare.websaleem.com` and `https://dev.shopshare.websaleem.com`. Throttled at 20 requests a second, burst 50 |
+| Cognito user pool and app client | Email as username, SRP sign-in, no client secret. Passwords: 8+ characters with upper case, lower case and a number |
+| DynamoDB table `shopshare-state-<stack>` | Keyed by `userId`, on-demand billing, encrypted, TTL on `ttl` for job and rate-limit records |
+| S3 bucket `shopshare-uploads-<account>-<region>` | Private. Objects expire after 3 days |
+| IAM role | Scoped to the resources above, plus Textract, `bedrock:InvokeModel`, SES send and the Cognito calls the Lambda makes |
+| CloudWatch alarms | Lambda errors and duration |
+
+Stack parameters:
+
+| Parameter | Default | Purpose |
+| --- | --- | --- |
+| `BedrockModelId` | `amazon.nova-lite-v1:0` | Model that parses the OCR text. The pipeline passes `amazon.nova-pro-v1:0` |
+| `LambdaS3KeyPrefix` | `uploads/` | Key prefix for uploaded files |
+| `SesFromEmail` | *(none — required)* | Verified SES sender for share emails |
+
+Stack outputs: `FunctionUrl` (the API Gateway URL, despite the name), `UserPoolId`, `UserPoolClientId`, `LambdaFunctionName`, `StateTableName`, `UploadBucketName`, `LambdaRoleArn`.
+
+> The upload bucket's name contains only the account and region, not the stack name, so two stacks from this template cannot coexist in one account and region. Today only `shopshare-stack` exists.
+
+## One-time setup
+
+1. **Bedrock model access.** Enable the model you will use in the Bedrock console for the stack's region.
+2. **SES.** Verify the address you will pass as `SesFromEmail`. While the SES account is in the sandbox, recipients must be verified too.
+3. **Site bucket and CloudFront.** The site bucket (`shopshare.websaleem.com`, and `dev.shopshare.websaleem.com` for the dev branch) and its CloudFront distribution are not created by anything in this repository. They must exist first.
+4. **Create the stack once by hand**, because `SesFromEmail` has no default and the deploy script does not pass it:
+
+   ```bash
+   aws cloudformation deploy --template-file infra/shopshare-backend.yml \
+     --stack-name shopshare-stack \
+     --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
+     --parameter-overrides BedrockModelId=amazon.nova-pro-v1:0 SesFromEmail=<verified-address>
+   ```
+
+   Later deploys reuse the stored value.
+5. **SSM parameters the builds read but nothing writes:**
+
+   | Parameter | Used by | Contents |
+   | --- | --- | --- |
+   | `/shopshare/prod/cloudfront-dist-id`, `/shopshare/dev/cloudfront-dist-id` | `buildspec.yml` | Distribution to invalidate. Falls back to the pipeline's `CloudFrontDistributionId` parameter |
+   | `/shopshare/expo-token` | `buildspec-mobile.yml` | Expo access token for EAS |
+   | `/shopshare/mobile/api-url` | `buildspec-mobile.yml` | API Gateway URL |
+   | `/shopshare/mobile/cognito-client-id` | `buildspec-mobile.yml` | Cognito app client id |
+
+   The API URL and Cognito ids for the website (`/shopshare/<prod|dev>/api-url`, `cognito-user-pool-id`, `cognito-client-id`) and `/shopshare/mobile/cognito-user-pool-id` are written by `backend/deploy/package_and_deploy.sh` on every deploy.
+
+## Automated deploy (CodePipeline)
+
+1. Create an AWS CodeConnection to the GitHub repository (Developer Tools → Settings → Connections).
+2. Deploy `infra/ci-cd.yaml` with:
+
+   | Parameter | Notes |
+   | --- | --- |
+   | `FullRepositoryId` | e.g. `your-username/ShopShare` |
+   | `BranchName` | default `main` |
+   | `CodeConnectionArn` | from step 1 |
+   | `NotificationEmail` | receives pipeline success and failure emails |
+   | `WebBucketName` | site bucket the build role may write to; default `websaleem.com` |
+   | `CloudFrontDistributionId` | distribution the build role may invalidate |
+
+3. Each push to the branch then runs two builds in parallel.
+
+   **Backend and website** (`buildspec.yml`):
+   - checks `backend/lambda/extract.py` compiles and builds `lambda.zip`;
+   - deploys the stack — `shopshare-stack` and the `shopshare.websaleem.com` bucket from `main`, `shopshare-stack-dev` and `dev.shopshare.websaleem.com` from any other branch — and exports its outputs to SSM;
+   - updates the Lambda code;
+   - writes `website/config.js` from SSM, syncs `website/` to the site bucket and invalidates CloudFront.
+
+   **Mobile** (`buildspec-mobile.yml`): `eas build --platform all --non-interactive --auto-submit` from `mobile/`.
+
+## Deploying by hand
 
 ```bash
-export AWS_REGION=us-east-1
-export BUCKET=websaleem-static                        # your existing site bucket
-export DIST_ID=EXAMPLEDISTID                          # your existing CloudFront dist id
-export FN_NAME=shopshare-extract
-export FN_ROLE_NAME=shopshare-extract-role
-export STATE_TABLE=ShopShareState
-export USER_POOL_NAME=ShopShareUsers
-export BEDROCK_MODEL_ID=amazon.nova-pro-v1:0   # set to the Bedrock model you will use
-```
+# Lambda package
+cd backend/lambda && ./build.sh               # -> backend/lambda/lambda.zip
 
----
+# Stack + SSM export
+cd ../deploy && ./package_and_deploy.sh shopshare-stack amazon.nova-pro-v1:0
 
-## 1. Package the Lambda
+# Lambda code (the template only carries a placeholder)
+aws lambda update-function-code \
+  --function-name shopshare-extract-shopshare-stack \
+  --zip-file fileb://../lambda/lambda.zip
 
-The Lambda is in `aws/lambda/`. The build script installs any required Python packages (none required for the built-in `boto3` use case), copies in `extract.py`, and produces a single `lambda.zip`.
-
-```bash
-cd aws/lambda
-./build.sh             # → aws/lambda/lambda.zip   (~10 MB)
-```
-
-If you choose **arm64** for the Lambda, edit `build.sh` and swap `manylinux2014_x86_64` for `manylinux2014_aarch64`.
-
----
-
-## 2. Create the Lambda role
-
-A minimal IAM role that lets the function write logs:
-
-```bash
-aws iam create-role \
-  --role-name "$FN_ROLE_NAME" \
-  --assume-role-policy-document '{
-    "Version":"2012-10-17",
-    "Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]
-  }'
-
-aws iam attach-role-policy \
-  --role-name "$FN_ROLE_NAME" \
-  --policy-arn arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
-
-aws iam attach-role-policy \
-  --role-name "$FN_ROLE_NAME" \
-  --policy-arn arn:aws:iam::aws:policy/AmazonDynamoDBFullAccess
-
-aws iam attach-role-policy \
-  --role-name "$FN_ROLE_NAME" \
-  --policy-arn arn:aws:iam::aws:policy/AmazonCognitoPowerUser
-
-# Wait ~10 s for IAM to propagate before the Lambda create call.
-```
-
----
-
-## 2a. Create DynamoDB Table
-
-```bash
-aws dynamodb create-table \
-  --table-name "$STATE_TABLE" \
-  --attribute-definitions AttributeName=userId,AttributeType=S \
-  --key-schema AttributeName=userId,KeyType=HASH \
-  --billing-mode PAY_PER_REQUEST
-```
-
----
-
-## 2b. Create Cognito User Pool
-
-```bash
-POOL_ID=$(aws cognito-idp create-user-pool \
-  --pool-name "$USER_POOL_NAME" \
-  --auto-verified-attributes email \
-  --policies 'PasswordPolicy={MinimumLength=8,RequireUppercase=false,RequireLowercase=false,RequireNumbers=false,RequireSymbols=false}' \
-  --query 'UserPool.Id' --output text)
-
-CLIENT_ID=$(aws cognito-idp create-user-pool-client \
-  --user-pool-id "$POOL_ID" \
-  --client-name shopshare-web \
-  --no-generate-secret \
-  --explicit-auth-flows ALLOW_USER_SRP_AUTH ALLOW_REFRESH_TOKEN_AUTH \
-  --query 'UserPoolClient.ClientId' --output text)
-
-echo "USER POOL ID: $POOL_ID"
-echo "CLIENT ID: $CLIENT_ID"
-
-# ⚠️ IMPORTANT: Paste these two IDs into your `app.js` file now!
-```
-
----
-
-## 3. Create the Lambda function
-
-```bash
-ROLE_ARN=$(aws iam get-role --role-name "$FN_ROLE_NAME" --query 'Role.Arn' --output text)
-
-aws lambda create-function \
-  --function-name "$FN_NAME" \
-  --runtime python3.12 \
-  --role "$ROLE_ARN" \
-  --handler extract.lambda_handler \
-  --architectures x86_64 \
-  --timeout 30 \
-  --memory-size 512 \
-  --zip-file fileb://lambda.zip \
-  --environment "Variables={STATE_TABLE=$STATE_TABLE,UPLOAD_BUCKET=$BUCKET,UPLOAD_PREFIX=uploads/,BEDROCK_MODEL_ID=$BEDROCK_MODEL_ID,AWS_REGION=$AWS_REGION}"
-```
-
-Notes:
--- `timeout=30s` — Bedrock responses for small parsing prompts typically return in a few seconds; PDFs are handled asynchronously via Textract.
-- `memory=512` — extraction is CPU-bound during JSON parsing of a few-KB response; 512 MB is the sweet spot (more memory = more vCPU on Lambda).
-
-To **update** the code later: `./build.sh && aws lambda update-function-code --function-name "$FN_NAME" --zip-file fileb://lambda.zip`.
-
----
-
-## 4. Create a Function URL
-
-```bash
-aws lambda create-function-url-config \
-  --function-name "$FN_NAME" \
-  --auth-type NONE \
-  --invoke-mode BUFFERED
-
-aws lambda add-permission \
-  --function-name "$FN_NAME" \
-  --statement-id FunctionURLAllowPublic \
-  --action lambda:InvokeFunctionUrl \
-  --principal '*' \
-  --function-url-auth-type NONE
-```
-
-This returns a URL like `https://abc123xyz.lambda-url.us-east-1.on.aws/`. Capture the hostname:
-
-```bash
-export FN_URL_HOST=$(aws lambda get-function-url-config --function-name "$FN_NAME" \
-  --query 'FunctionUrl' --output text | sed -E 's,^https://([^/]+)/?$,\1,')
-echo "$FN_URL_HOST"
-```
-
-> ⚠ `auth-type=NONE` makes the URL public. Anyone who discovers the hostname can hit it. If you want to harden this, see "Hardening" at the bottom.
-
----
-
-## 5. Upload the frontend to S3
-
-Assuming your existing site bucket is `$BUCKET` and CloudFront serves it from the bucket root (the existing `secureparking/`, `securebin/`, etc. paths confirm this layout):
-
-```bash
-cd ../frontend
-aws s3 cp index.html s3://$BUCKET/shopshare/ --content-type text/html
-aws s3 cp app.css   s3://$BUCKET/shopshare/ --content-type text/css
-aws s3 cp app.js    s3://$BUCKET/shopshare/ --content-type application/javascript
-```
-
-If you'd rather sync the whole folder:
-
-```bash
-aws s3 sync . s3://$BUCKET/shopshare/ \
-  --exclude "*.DS_Store" \
+# Website
+cd ../..
+cp website/config.example.js website/config.js   # then fill in the three stack outputs
+aws s3 sync website/ s3://shopshare.websaleem.com/ \
+  --exclude "*.DS_Store" --exclude "config.example.js" \
   --cache-control "public, max-age=300"
+aws cloudfront create-invalidation --distribution-id <dist-id> --paths "/*"
 ```
 
----
+`build.sh` targets Python 3.12 on x86_64. `requirements.txt` is empty because `boto3` ships with the Lambda runtime.
 
-## 6. Add the API behavior to CloudFront
+## Testing a deployment
 
-In the AWS console, open your distribution (`$DIST_ID`) → **Origins** → **Create origin**:
-
-| Field                       | Value                                                          |
-| --------------------------- | -------------------------------------------------------------- |
-| Origin domain               | `<the value of $FN_URL_HOST>` *(do not pick from the dropdown — paste it)* |
-| Protocol                    | HTTPS only                                                     |
-| Origin path                 | *(empty)*                                                      |
-| Name                        | `shopshare-lambda`                                           |
-| Add custom header           | *(none)*                                                       |
-
-Then **Behaviors → Create behavior**:
-
-| Field                          | Value                                              |
-| ------------------------------ | -------------------------------------------------- |
-| Path pattern                   | `/shopshare/api/*`                               |
-| Origin                         | `shopshare-lambda`                               |
-| Viewer protocol policy         | Redirect HTTP to HTTPS                             |
-| Allowed HTTP methods           | GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE       |
-| Cache policy                   | **CachingDisabled** (managed)                      |
-| Origin request policy          | **AllViewerExceptHostHeader** (managed)            |
-| Response headers policy        | *(none)*                                           |
-| Compress objects automatically | Yes                                                |
-
-Behavior **precedence matters**: the new `/shopshare/api/*` behavior must come **before** any existing `/shopshare/*` behavior in the ordering list. CloudFront matches top-down.
-
-If you don't already have a behavior for static `/shopshare/*`, create one too:
-
-| Field                          | Value                                     |
-| ------------------------------ | ----------------------------------------- |
-| Path pattern                   | `/shopshare/*`                          |
-| Origin                         | your existing S3 origin                   |
-| Viewer protocol policy         | Redirect HTTP to HTTPS                    |
-| Cache policy                   | **CachingOptimized** (managed)            |
-| Compress objects automatically | Yes                                       |
-
----
-
-## 7. Invalidate the cache
-
-```bash
-aws cloudfront create-invalidation \
-  --distribution-id "$DIST_ID" \
-  --paths "/shopshare/*"
-```
-
----
-
-## 8. Test
-
-1. Open `https://shopshare.websaleem.com/` in a browser.
+1. Open `https://shopshare.websaleem.com/`, sign up and confirm the email code.
 2. Add a person.
-3. Switch to **AI Import**, upload a JPG/PNG/PDF receipt, click **Extract Items with AI**.
-5. The pending list should populate. Assign rows to people, click **Add All**, and watch the per-person split fill in.
+3. On **AI Import**, upload a JPG, PNG or PDF receipt and extract the items.
+4. The pending list should fill. Assign rows to people, accept them, and watch the per-person split update.
+5. Refresh the page: the people and items should still be there.
 
-If something doesn't work:
-
-| Symptom                                 | Likely cause                                                                         |
-| --------------------------------------- | ------------------------------------------------------------------------------------- |
-| 403 from `/shopshare/api/extract`     | The Lambda Function URL permission isn't attached, or CloudFront origin protocol is set to HTTP. |
-| 502 with `Extraction failed: ...`       | Lambda raised — check CloudWatch Logs `/aws/lambda/shopshare-extract`.             |
-| `Missing header`                         | CloudFront isn't forwarding headers the Lambda expects. Ensure the origin request policy forwards required headers (use **AllViewerExceptHostHeader** to forward all viewer headers except `Host`). |
-| 413 `File too large`                    | Receipt > 5 MB. Resize on the client or raise `MAX_BYTES` in `extract.py` (still must stay below Lambda's 6 MB sync limit). |
-| CSS/JS not updating                     | CloudFront cached old assets. Re-run the invalidation in step 7.                      |
-
----
-
-## Cost estimate
-
-At portfolio traffic (a few hundred views/month, a few dozen extractions):
-
-| Service             | Free tier                           | Realistic monthly cost |
-| ------------------- | ----------------------------------- | ---------------------- |
-| S3                  | 5 GB / 20K GETs / 2K PUTs           | ~$0.01                 |
-| CloudFront          | 1 TB transfer + 10M HTTP requests   | $0                     |
-| Lambda              | 1M requests + 400K GB-s             | $0                     |
-| Lambda Function URL | included with Lambda                | $0                     |
-| CloudWatch Logs     | 5 GB ingestion + 5 GB storage       | $0                     |
-
-Total: **$0–1/month**.
-
----
-
-## Hardening
-
-- **Rate limit.** If the Function URL is hammered, your Lambda invocation count climbs (and your Bedrock/Textract bill may increase). Add a CloudFront **WAF web ACL** with a rate-based rule (`/shopshare/api/*`, e.g. 60 req/5 min/IP).
-- **CloudFront-only access.** Rotate Function URL `auth-type` to `AWS_IAM`, attach an **OAC** (Origin Access Control) to the CloudFront origin so only signed CloudFront requests reach Lambda. This prevents direct hits to the `*.lambda-url.*.on.aws` host.
-- **Stricter CSP.** Add a `Content-Security-Policy` response header policy in CloudFront for `/shopshare/*` — at minimum, `default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' https://cdnjs.cloudflare.com 'unsafe-inline'; connect-src 'self';`.
-- **Key never sees disk.** The Lambda doesn't write logs containing the API key, but if you add custom logging, be careful not to `print(event)` — the headers contain the key.
-
----
+| Symptom | Likely cause |
+| --- | --- |
+| 401 from every `/api/*` call | No token, an expired token, or `config.js` holds the ids of a different user pool than the API's authorizer |
+| CORS error in the browser | The page is not served from one of the two allowed origins |
+| 413 `File too large` | Receipt over 5 MB |
+| 429 | The per-user hourly limit was reached (30 extractions, 10 shares, 60 state calls) |
+| 500 or 502 on extract | Check the Lambda's CloudWatch logs; usually Bedrock model access is not enabled or the model id is wrong |
+| Share reports the email failed | `SesFromEmail` is not verified, or SES is in the sandbox and the recipient is not verified |
+| CSS/JS not updating | CloudFront cached the old files; invalidate again |
 
 ## Tear-down
 
 ```bash
-aws cloudfront list-distributions  # find the behaviors and remove the /shopshare/api/* one
-aws lambda delete-function-url-config --function-name "$FN_NAME"
-aws lambda delete-function --function-name "$FN_NAME"
-aws iam detach-role-policy --role-name "$FN_ROLE_NAME" \
-  --policy-arn arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
-aws iam delete-role --role-name "$FN_ROLE_NAME"
-aws s3 rm s3://$BUCKET/shopshare/ --recursive
+aws s3 rm s3://shopshare-uploads-<account>-<region>/ --recursive   # the bucket must be empty
+aws cloudformation delete-stack --stack-name shopshare-stack
 ```
 
-## Automated deploy via AWS CodePipeline
-
-An AWS CodePipeline is defined in `infra/ci-cd.yaml`. It uses CodeBuild to build the Lambda package, deploy the CloudFormation stack, and update the Lambda function code. To set it up:
-
-1. Create an AWS CodeConnection to your GitHub repo in the AWS Console (Developer Tools → Settings → Connections). CodeConnections are **free**.
-2. Deploy the `infra/ci-cd.yaml` stack with parameters:
-   - `FullRepositoryId` (e.g. `your-username/ShopShare`)
-   - `BranchName` (default: `main`)
-   - `CodeConnectionArn` (the ARN from step 1)
-   - `NotificationEmail` (for build success/failure alerts)
-3. The pipeline triggers automatically on pushes to the configured branch and:
-   - Validates Python source syntax
-   - Builds `lambda.zip`
-   - Deploys the CloudFormation backend stack
-   - Updates the Lambda function code
-   - Builds the mobile app via EAS (parallel stage)
+Deleting the stack deletes the user pool and the state table with it. The site bucket, the CloudFront distribution and the SSM parameters are separate and are left in place.
