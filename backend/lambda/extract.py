@@ -59,7 +59,6 @@ _extra_origins = {o.strip() for o in os.environ.get("ALLOWED_ORIGINS_EXTRA", "")
 ALLOWED_ORIGINS = {
     "https://shopshare.websaleem.com",
     "https://dev.shopshare.websaleem.com",
-    "https://dev.websaleem.com",
 } | _extra_origins
 
 # Security: per-user rate limiting (extract/share endpoints)
@@ -69,6 +68,12 @@ RATE_LIMIT_MAX_EXTRACT = 30  # max extract calls per hour per user
 RATE_LIMIT_MAX_SHARE = 10    # max share calls per hour per user
 RATE_LIMIT_MAX_STATE = 60    # max state read/write calls per hour per user
 RATE_LIMIT_MAX_ACCOUNT = 5   # max account deletion attempts per hour per user
+# /share sends email to an address the caller picks, so cap it per day too,
+# and across all users, so that throwaway accounts cannot turn it into a
+# spam relay for the SES sender.
+SHARE_USER_MAX_PER_DAY = int(os.environ.get("SHARE_USER_MAX_PER_DAY", "30"))
+SHARE_GLOBAL_MAX_PER_DAY = int(os.environ.get("SHARE_GLOBAL_MAX_PER_DAY", "300"))
+STATE_MAX_BYTES = 350_000
 
 _EMAIL_RE = re.compile(r'^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$')
 
@@ -206,7 +211,7 @@ def _handle_post_state(event):
         # M-1 fix: state from frontend is already a JSON string — measure it directly, not double-encoded
         # Fix #6: Measure in bytes (not characters) to handle multi-byte Unicode
         state_size = len(state.encode('utf-8')) if isinstance(state, str) else len(json.dumps(state).encode('utf-8'))
-        if state_size > 350_000:
+        if state_size > STATE_MAX_BYTES:
             logger.warning("[STATE] State too large: %d bytes, user=%s", state_size, user_id)
             return _resp(413, {"error": "State too large. Please clear some history or items."})
         table = _dynamodb.Table(STATE_TABLE_NAME)
@@ -398,7 +403,6 @@ def _extract(file_bytes: bytes, mime_type: str, user_id: str = "") -> list[dict]
     extracted_text = "\n".join(lines).strip()
     logger.info("[EXTRACT:IMG] Textract OCR in %.0fms, blocks=%d, lines=%d, text_len=%d",
                 textract_elapsed, len(blocks), len(lines), len(extracted_text))
-    logger.info("[EXTRACT:IMG] OCR text preview (first 500 chars): %s", extracted_text[:500])
 
     # 2) Ask Bedrock LLM to parse the extracted text into JSON items
     prompt = PROMPT + "\n\nOCR_TEXT:\n" + (extracted_text or "")
@@ -433,7 +437,6 @@ def _extract(file_bytes: bytes, mime_type: str, user_id: str = "") -> list[dict]
     raw_out = response.get("body").read()
     text = raw_out.decode("utf-8").strip()
     logger.info("[EXTRACT:IMG] Bedrock responded in %.0fms, response_len=%d", bedrock_elapsed, len(text))
-    logger.info("[EXTRACT:IMG] Bedrock raw response preview (first 500 chars): %s", text[:500])
 
     try:
         wrapper = json.loads(text)
@@ -447,11 +450,10 @@ def _extract(file_bytes: bytes, mime_type: str, user_id: str = "") -> list[dict]
         if text.endswith("```"):
             text = text[:-3]
         text = text.strip()
-        logger.info("[EXTRACT:IMG] Parsed Bedrock content text (first 500 chars): %s", text[:500])
             
         parsed = json.loads(text)
     except Exception:
-        logger.exception("[EXTRACT:IMG] Failed to parse Bedrock JSON output, raw text: %s", text[:1000])
+        logger.exception("[EXTRACT:IMG] Failed to parse Bedrock JSON output (len=%d)", len(text))
         raise RuntimeError("Bedrock returned unparseable JSON")
 
     if not isinstance(parsed, dict) or "items" not in parsed:
@@ -481,8 +483,12 @@ def _handle_extract_status(event):
     try:
         owner_resp = _dynamodb.Table(STATE_TABLE_NAME).get_item(Key={"userId": f"job#{job_id}"})
         owner_item = owner_resp.get("Item", {})
-        if owner_item and owner_item.get("owner") != user_id:
-            logger.warning("[STATUS] Job ownership mismatch: user=%s jobId=%s", user_id, job_id)
+        # A MISSING ownership record is not a pass. The record is written when
+        # the job starts, but that write is best-effort — and treating "absent"
+        # as "allowed" let any authenticated user poll any Textract jobId and
+        # read someone else's receipt text.
+        if not owner_item or owner_item.get("owner") != user_id:
+            logger.warning("[STATUS] Job ownership not confirmed: user=%s jobId=%s", user_id, job_id)
             return _resp(403, {"error": "Access denied"})
     except Exception:
         # Fix #4: Fail closed — deny access if ownership cannot be verified
@@ -504,7 +510,7 @@ def _handle_extract_status(event):
         return _resp(202, {"status": status})
     if status != "SUCCEEDED":
         logger.error("[STATUS] Textract job failed: status=%s, jobId=%s", status, job_id)
-        return _resp(502, {"error": f"Textract job failed: {status}", "details": resp})
+        return _resp(502, {"error": f"Textract job failed: {status}"})
 
     # Gather all blocks (handle pagination)
     blocks = resp.get("Blocks", [])
@@ -524,7 +530,6 @@ def _handle_extract_status(event):
     extracted_text = "\n".join(lines).strip()
     logger.info("[STATUS] Textract complete: pages=%d, blocks=%d, lines=%d, text_len=%d",
                 page_count, len(blocks), len(lines), len(extracted_text))
-    logger.info("[STATUS] OCR text preview (first 500 chars): %s", extracted_text[:500])
 
     # Ask Bedrock to parse
     prompt = PROMPT + "\n\nOCR_TEXT:\n" + (extracted_text or "")
@@ -558,7 +563,6 @@ def _handle_extract_status(event):
     raw_out = response.get("body").read()
     text = raw_out.decode("utf-8").strip()
     logger.info("[STATUS] Bedrock responded in %.0fms, response_len=%d", bedrock_elapsed, len(text))
-    logger.info("[STATUS] Bedrock raw response preview (first 500 chars): %s", text[:500])
 
     try:
         wrapper = json.loads(text)
@@ -572,11 +576,10 @@ def _handle_extract_status(event):
         if text.endswith("```"):
             text = text[:-3]
         text = text.strip()
-        logger.info("[STATUS] Parsed Bedrock content text (first 500 chars): %s", text[:500])
         
         parsed = json.loads(text)
     except Exception:
-        logger.exception("[STATUS] Failed to parse Bedrock JSON output, raw text: %s", text[:1000])
+        logger.exception("[STATUS] Failed to parse Bedrock JSON output (len=%d)", len(text))
         return _resp(502, {"error": "Failed to parse extraction results. Please try again."})
 
     if not isinstance(parsed, dict) or "items" not in parsed:
@@ -670,8 +673,16 @@ def _get_cors_origin(origin: str) -> str:
     return ""
 
 
+class _DecimalEncoder(json.JSONEncoder):
+    """DynamoDB returns numbers as Decimal, which json.dumps cannot encode."""
+    def default(self, o):
+        if isinstance(o, decimal.Decimal):
+            return int(o) if o == o.to_integral_value() else float(o)
+        return super().default(o)
+
+
 def _resp(status: int, body, origin: str = "") -> dict:
-    resp_body = json.dumps(body)
+    resp_body = json.dumps(body, cls=_DecimalEncoder)
     if status >= 400:
         logger.warning("[RESP] status=%d body=%s", status, resp_body[:500])
     cors_origin = _get_cors_origin(origin)
@@ -702,42 +713,165 @@ def _with_origin(resp: dict, origin: str) -> dict:
     return resp
 
 
-def _check_rate_limit(user_id: str, action: str, max_count: int) -> bool:
-    """Simple DynamoDB-based per-user rate limiter. Returns True if allowed."""
+def _check_rate_limit(user_id: str, action: str, max_count: int, window: int = RATE_LIMIT_WINDOW) -> bool:
+    """DynamoDB-based fixed-window rate limiter. Returns True if allowed.
+
+    Uses conditional writes so parallel requests cannot slip past the cap
+    (a read-then-write let concurrent calls all see the same count).
+    """
     try:
         table = _dynamodb.Table(RATE_LIMIT_TABLE)
         now = int(time.time())
+        cutoff = now - window
         window_key = f"{user_id}#ratelimit#{action}"
-        resp = table.get_item(Key={"userId": window_key})
-        item = resp.get("Item", {})
-        window_start = item.get("windowStart", 0)
-        count = item.get("count", 0)
-
-        if now - window_start > RATE_LIMIT_WINDOW:
-            # New window — M-5: include TTL so records self-expire from DynamoDB
-            table.put_item(Item={
-                "userId": window_key,
-                "windowStart": now,
-                "count": 1,
-                "ttl": now + RATE_LIMIT_WINDOW * 2
-            })
-            return True
-
-        if count >= max_count:
-            logger.warning("[RATE_LIMIT] User %s exceeded %s limit (%d/%d)", user_id, action, count, max_count)
-            return False
-
-        table.update_item(
-            Key={"userId": window_key},
-            UpdateExpression="SET #c = #c + :inc",
-            ExpressionAttributeNames={"#c": "count"},
-            ExpressionAttributeValues={":inc": 1}
-        )
-        return True
+        names = {"#c": "count", "#ws": "windowStart"}
+        for _ in range(2):
+            # 1) Inside the current window: count up only while under the cap.
+            try:
+                table.update_item(
+                    Key={"userId": window_key},
+                    UpdateExpression="SET #c = #c + :one",
+                    ConditionExpression="#ws >= :cutoff AND #c < :max",
+                    ExpressionAttributeNames=names,
+                    ExpressionAttributeValues={":one": 1, ":cutoff": cutoff, ":max": max_count},
+                )
+                return True
+            except ClientError as e:
+                if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+            # 2) No record yet, or the window has expired: start a new one.
+            #    M-5: include TTL so records self-expire from DynamoDB.
+            try:
+                table.update_item(
+                    Key={"userId": window_key},
+                    UpdateExpression="SET #c = :one, #ws = :now, #t = :ttl",
+                    ConditionExpression="attribute_not_exists(#ws) OR #ws < :cutoff",
+                    ExpressionAttributeNames={**names, "#t": "ttl"},
+                    ExpressionAttributeValues={":one": 1, ":now": now, ":cutoff": cutoff, ":ttl": now + window * 2},
+                )
+                return True
+            except ClientError as e:
+                if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+            # Neither applied. Either the cap is reached, or another request
+            # just opened a new window; one more pass tells the two apart.
+        logger.warning("[RATE_LIMIT] User %s exceeded %s limit (%d per %ds)", user_id, action, max_count, window)
+        return False
     except Exception:
         # H-2 fix: fail closed — if rate-limit infra has issues, deny the request
         logger.exception("[RATE_LIMIT] Failed to check rate limit, denying request")
         return False
+
+
+def _clean_share_items(items):
+    """Validate the caller's items: plain values only, bounded sizes."""
+    cleaned = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("Item") or "Item")[:200]
+        try:
+            price = decimal.Decimal(str(it.get("Price", 0)))
+        except (TypeError, ValueError, decimal.InvalidOperation):
+            price = decimal.Decimal("0")
+        if not price.is_finite() or not (decimal.Decimal("0") <= price <= decimal.Decimal("1000000")):
+            price = decimal.Decimal("0")
+        belongs = str(it.get("BelongsTo") or "Unassigned")[:100]
+        cleaned.append({"Item": name, "Price": float(round(price, 2)), "BelongsTo": belongs})
+    return cleaned
+
+
+def _clamp_pct(value):
+    try:
+        pct = float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return pct if 0 <= pct <= 100 else 0.0
+
+
+def _build_shared_bill(shop_name, items, tax_pct, discount_pct):
+    """A saved-bill entry in the same shape the website and app write to history."""
+    subtotal = sum(it["Price"] for it in items)
+    tax = subtotal * tax_pct / 100
+    discount = (subtotal + tax) * discount_pct / 100
+    people_subtotals = {}
+    for it in items:
+        people_subtotals[it["BelongsTo"]] = people_subtotals.get(it["BelongsTo"], 0) + it["Price"]
+    return {
+        "id": str(int(time.time() * 1000)),
+        "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "shopName": f"{shop_name or 'Bill'} (shared)",
+        "items": items,
+        "subtotal": round(subtotal, 2),
+        "tax": round(tax, 2),
+        "discount": round(discount, 2),
+        "total": round(subtotal + tax - discount, 2),
+        "peopleSubtotals": {k: round(v, 2) for k, v in people_subtotals.items()},
+        "shared": True,
+    }
+
+
+def _add_shared_bill(target_sub, bill):
+    """Put the shared bill at the top of the recipient's saved bills (history).
+
+    Shared bills used to be appended to `items`, but both clients clear `items`
+    on every load, so they were never seen. They also went back as a map full
+    of Decimals, which GET /state could not serialise. History survives
+    reloads, and the state is written back as a JSON string like the clients do.
+    """
+    table = _dynamodb.Table(STATE_TABLE_NAME)
+    max_retries = 3
+    for attempt in range(max_retries):
+        resp = table.get_item(Key={"userId": target_sub})
+        existing_item = resp.get("Item")
+        raw_state = (existing_item or {}).get("state", {})
+        current_version = int((existing_item or {}).get("_share_version", 0))
+
+        if isinstance(raw_state, str):
+            try:
+                target_state = json.loads(raw_state) if raw_state else {}
+            except json.JSONDecodeError:
+                target_state = {}
+        elif isinstance(raw_state, dict):
+            target_state = json.loads(json.dumps(raw_state, cls=_DecimalEncoder))
+        else:
+            target_state = {}
+        if not isinstance(target_state, dict):
+            target_state = {}
+
+        history = target_state.get("history")
+        if not isinstance(history, list):
+            history = []
+        target_state["history"] = [bill] + history
+
+        new_state = json.dumps(target_state)
+        if len(new_state.encode("utf-8")) > STATE_MAX_BYTES:
+            logger.warning("[SHARE] Recipient state would exceed size limit; bill not stored")
+            return False
+
+        new_item = {**(existing_item or {}), "userId": target_sub, "state": new_state,
+                    "_share_version": current_version + 1}
+        try:
+            if existing_item:
+                # Conditional write: fail if another share has written since we read
+                table.put_item(
+                    Item=new_item,
+                    ConditionExpression="attribute_not_exists(#v) OR #v = :cv",
+                    ExpressionAttributeNames={"#v": "_share_version"},
+                    ExpressionAttributeValues={":cv": current_version},
+                )
+            else:
+                table.put_item(Item=new_item, ConditionExpression="attribute_not_exists(userId)")
+            return True
+        except ClientError as ce:
+            if ce.response["Error"]["Code"] == "ConditionalCheckFailedException" and attempt < max_retries - 1:
+                logger.warning("[SHARE] Concurrent write conflict, retrying (attempt %d/%d)", attempt + 2, max_retries)
+                time.sleep(0.1 * (attempt + 1))
+                continue
+            raise
+    return False
+
+
 def _handle_share(event):
     logger.info("[SHARE] POST handler entered")
     try:
@@ -746,189 +880,103 @@ def _handle_share(event):
         logger.warning("[SHARE] auth failed: %s", e)
         return _resp(401, {"error": "Unauthorized"})
 
-    # H-4: Rate limit check — fail closed (same as /extract)
-    try:
-        if not _check_rate_limit(sender_id, "share", RATE_LIMIT_MAX_SHARE):
-            return _resp(429, {"error": "Rate limit exceeded. Please try again later."})
-    except Exception:
-        logger.exception("[SHARE] Rate limit check failed, denying request as precaution")
-        return _resp(429, {"error": "Service temporarily unavailable. Please try again later."})
+    # H-4: Rate limits — fail closed (same as /extract)
+    if not _check_rate_limit(sender_id, "share", RATE_LIMIT_MAX_SHARE) or \
+            not _check_rate_limit(sender_id, "share_day", SHARE_USER_MAX_PER_DAY, window=86400):
+        return _resp(429, {"error": "Rate limit exceeded. Please try again later."})
 
     try:
         # Fix #18: Use _read_json_body for consistent base64 body handling
         body = _read_json_body(event)
-        target_email = body.get("email", "").strip()
-        # H-2: Cap shopName length to prevent abuse in SES subject/body
-        shopName = body.get("shopName", "").strip()[:200]
-        items = body.get("items", [])
+        if not isinstance(body, dict):
+            return _resp(400, {"error": "Invalid request body"})
+        target_email = str(body.get("email") or "").strip()
+        # H-2: Cap shopName length; it only ever appears HTML-escaped in the body
+        shop_name = re.sub(r"[\x00-\x1f\x7f]", "", str(body.get("shopName") or "")).strip()[:200]
+        items = body.get("items") or []
 
-        if not target_email or not items:
+        if not target_email or not isinstance(items, list) or not items:
             return _resp(400, {"error": "Missing email or items in request body"})
-
-        # Validate email format
-        if not _EMAIL_RE.match(target_email):
+        # The regex allows no quotes or spaces, which also keeps the Cognito
+        # filter below safe from injection.
+        if len(target_email) > 254 or not _EMAIL_RE.match(target_email):
             return _resp(400, {"error": "Invalid email address format"})
-
-        # Limit items count to prevent abuse
         if len(items) > 200:
             return _resp(400, {"error": "Too many items (max 200)"})
+
+        items = _clean_share_items(items)
+        if not items:
+            return _resp(400, {"error": "Missing email or items in request body"})
 
         # L-1: Use module-level USER_POOL_ID — no hardcoded fallback
         if not USER_POOL_ID:
             logger.error("[SHARE] USER_POOL_ID env var not set")
             return _resp(500, {"error": "Server configuration error"})
-        
-        # Look up target user by email
+        ses_from = os.environ.get("SES_FROM_EMAIL", "")
+        if not ses_from:
+            logger.error("[SHARE] SES_FROM_EMAIL env var not set")
+            return _resp(500, {"error": "Server configuration error"})
+
+        # Global cap across every account, checked last so that rejected
+        # requests do not use it up.
+        if not _check_rate_limit("global", "share_day", SHARE_GLOBAL_MAX_PER_DAY, window=86400):
+            logger.error("[SHARE] Global daily share limit reached")
+            return _resp(429, {"error": "Sharing is busy right now. Please try again later."})
+
         target_sub = None
-        # H-1: Sanitize email to prevent Cognito filter injection — strip any double-quotes
-        safe_email = target_email.replace('"', '')
         try:
             res = _cognito.list_users(
                 UserPoolId=USER_POOL_ID,
-                Filter=f'email = "{safe_email}"',
+                Filter=f'email = "{target_email}"',
                 Limit=1
             )
-            users = res.get("Users", [])
-            if users:
-                target_user = users[0]
-                for attr in target_user.get("Attributes", []):
-                    if attr["Name"] == "sub":
-                        target_sub = attr["Value"]
-                        break
-        except Exception as e:
+            for attr in (res.get("Users") or [{}])[0].get("Attributes", []):
+                if attr["Name"] == "sub":
+                    target_sub = attr["Value"]
+                    break
+        except Exception:
             logger.exception("[SHARE] Cognito lookup failed")
 
-        dynamo_success = False
+        bill = _build_shared_bill(shop_name, items, _clamp_pct(body.get("taxPct")), _clamp_pct(body.get("discountPct")))
+
         if target_sub:
-            # H-1: Use update_item with list_append instead of put_item to avoid race conditions
-            table = _dynamodb.Table(STATE_TABLE_NAME)
             try:
-                # H-3: Validate every field before writing into another user's DynamoDB
-                shared_items = []
-                for item in items:
-                    raw_name = str(item.get('Item', 'Item'))[:200]
-                    try:
-                        raw_price = decimal.Decimal(str(item.get('Price', 0)))
-                    except (TypeError, ValueError, decimal.InvalidOperation):
-                        raw_price = decimal.Decimal('0.0')
-                    if not (decimal.Decimal('0.0') <= raw_price <= decimal.Decimal('1000000.0')):
-                        raw_price = decimal.Decimal('0.0')
-                    shared_items.append({
-                        "Item": f"{raw_name} (Shared)",
-                        "Price": raw_price,
-                        "BelongsTo": "Unassigned"  # always reset assignment on share
-                    })
+                _add_shared_bill(target_sub, bill)
+            except Exception:
+                logger.exception("[SHARE] Failed to add shared bill to recipient state")
 
-                # H-1: Optimistic locking with retries to prevent concurrent-write race conditions
-                MAX_SHARE_RETRIES = 3
-                for attempt in range(MAX_SHARE_RETRIES):
-                    try:
-                        resp = table.get_item(Key={"userId": target_sub})
-                        existing_item = resp.get("Item")
-                        target_state_raw = (existing_item or {}).get("state", {})
-                        current_version = int((existing_item or {}).get("_share_version", 0))
+        # C-1: HTML-escape every user-supplied value in the email
+        target_name = str(body.get("name") or "")
+        their_items = [it for it in items if it["BelongsTo"] == target_name] if target_name else []
+        items_html = ""
+        if their_items:
+            items_html += "<h3>Your Items</h3><ul>"
+            for it in their_items:
+                items_html += f"<li>{html_escape(it['Item'])} - ${it['Price']:.2f}</li>"
+            their_total = sum(it["Price"] for it in their_items)
+            items_html += f"</ul><p><strong>Your Total: ${their_total:.2f}</strong></p><hr/>"
 
-                        if isinstance(target_state_raw, str):
-                            target_state = json.loads(target_state_raw, parse_float=decimal.Decimal)
-                        elif isinstance(target_state_raw, dict):
-                            target_state = target_state_raw
-                        else:
-                            target_state = {}
+        items_html += "<h3>Full Bill Summary</h3><ul>"
+        for it in items:
+            items_html += (f"<li>{html_escape(it['Item'])} - ${it['Price']:.2f} "
+                           f"<i>(Assigned to: {html_escape(it['BelongsTo'])})</i></li>")
+        items_html += f"</ul><p><strong>Total Bill: ${bill['total']:.2f}</strong></p>"
 
-                        existing_items = target_state.get("items", [])
-                        existing_items.extend(shared_items)
-                        target_state["items"] = existing_items
+        title_text = f"ShopShare Bill - {html_escape(shop_name)}" if shop_name else "ShopShare Bill"
+        # The same wording whether or not the address has an account, so the
+        # endpoint does not reveal who is registered.
+        cta_text = ("Sign in to ShopShare with this email address to find this bill under your saved bills. "
+                    "If you don't have an account, signing up with this address lets future shared bills appear there.")
 
-                        new_dynamo_item = {
-                            "userId": target_sub,
-                            "state": target_state,
-                            "_share_version": current_version + 1
-                        }
-                        if existing_item:
-                            # Conditional write: fail if another process has written since we read
-                            table.put_item(
-                                Item=new_dynamo_item,
-                                ConditionExpression="attribute_not_exists(#v) OR #v = :cv",
-                                ExpressionAttributeNames={"#v": "_share_version"},
-                                ExpressionAttributeValues={":cv": current_version}
-                            )
-                        else:
-                            table.put_item(
-                                Item=new_dynamo_item,
-                                ConditionExpression="attribute_not_exists(userId)"
-                            )
-                        dynamo_success = True
-                        break
-                    except ClientError as ce:
-                        if ce.response['Error']['Code'] == 'ConditionalCheckFailedException' and attempt < MAX_SHARE_RETRIES - 1:
-                            logger.warning("[SHARE] Concurrent write conflict, retrying (attempt %d/%d)", attempt + 2, MAX_SHARE_RETRIES)
-                            time.sleep(0.1 * (attempt + 1))
-                            continue
-                        logger.exception("[SHARE] DynamoDB write failed after %d attempts", attempt + 1)
-                        break
-                    except Exception:
-                        logger.exception("[SHARE] DynamoDB update failed")
-                        break
-            except Exception as e:
-                logger.exception("[SHARE] DynamoDB inject failed")
-
-        # Send SES Email regardless of dynamo_success
-        # C-1: HTML-escape all user-supplied values
         try:
             _ses = boto3.client("ses", region_name=AWS_REGION)
-            # Fix #8: Require SES_FROM_EMAIL env var — no personal email fallback
-            ses_from = os.environ.get("SES_FROM_EMAIL", "")
-            if not ses_from:
-                logger.error("[SHARE] SES_FROM_EMAIL env var not set")
-                raise ValueError("SES_FROM_EMAIL not configured")
-            
-            target_name = body.get("name", "")
-            their_items = [it for it in items if it.get("BelongsTo") == target_name] if target_name else []
-            
-            items_html = ""
-            if their_items:
-                items_html += "<h3>Your Items</h3><ul>"
-                for it in their_items:
-                    safe_item = html_escape(str(it.get('Item', 'Item')))
-                    try:
-                        safe_price = float(it.get('Price', 0))
-                    except (TypeError, ValueError):
-                        safe_price = 0.0
-                    items_html += f"<li>{safe_item} - ${safe_price:.2f}</li>"
-                try:
-                    their_total = sum([float(it.get("Price", 0)) for it in their_items])
-                except (TypeError, ValueError):
-                    their_total = 0.0
-                items_html += f"</ul><p><strong>Your Total: ${their_total:.2f}</strong></p><hr/>"
-                
-            items_html += "<h3>Full Bill Summary</h3><ul>"
-            for it in items:
-                safe_item = html_escape(str(it.get('Item', 'Item')))
-                try:
-                    safe_price = float(it.get('Price', 0))
-                except (TypeError, ValueError):
-                    safe_price = 0.0
-                safe_assigned = html_escape(str(it.get("BelongsTo") or "Unassigned"))
-                items_html += f"<li>{safe_item} - ${safe_price:.2f} <i>(Assigned to: {safe_assigned})</i></li>"
-            try:
-                total = sum([float(it.get("Price", 0)) for it in items])
-            except (TypeError, ValueError):
-                total = 0.0
-            items_html += f"</ul><p><strong>Total Bill: ${total:.2f}</strong></p>"
-            
-            cta_text = 'Log in to the ShopShare app to view and manage these items.' if dynamo_success else 'Sign up for ShopShare to manage your bills!'
-            
-            safe_shop = html_escape(shopName) if shopName else ""
-            # Strip control characters from subject to prevent header injection
-            clean_shop = re.sub(r'[\x00-\x1f\x7f]', '', shopName) if shopName else ""
-            subject_text = f"ShopShare Bill from {clean_shop}" if clean_shop else "ShopShare: You've received a shared bill!"
-            title_text = f"ShopShare Bill - {safe_shop}" if safe_shop else "ShopShare Bill"
-
             _ses.send_email(
                 Source=ses_from,
                 Destination={"ToAddresses": [target_email]},
                 Message={
-                    "Subject": {"Data": subject_text},
+                    # A fixed subject: caller-supplied text in the subject line
+                    # made phishing through this sender easy.
+                    "Subject": {"Data": "A bill was shared with you on ShopShare"},
                     "Body": {
                         "Html": {
                             "Data": f"<h2>{title_text}</h2><p>A bill has been shared with you!</p>{items_html}<p>{cta_text}</p>"
@@ -938,13 +986,10 @@ def _handle_share(event):
             )
         except Exception as e:
             logger.warning("[SHARE] SES email failed: %s", e)
-            if not dynamo_success:
-                return _resp(500, {"error": "Failed to share bill. Please try again."})
-            return _resp(200, {"message": "Items shared to app, but email notification failed."})
+            return _resp(502, {"error": "Failed to send the bill. Please try again."})
 
-        msg = "Items shared and email sent!" if dynamo_success else "User not registered, but email sent successfully!"
-        return _resp(200, {"message": msg})
+        return _resp(200, {"message": "Bill shared."})
 
-    except Exception as e:
+    except Exception:
         logger.exception("[SHARE] Unhandled error")
         return _resp(500, {"error": "An unexpected error occurred."})

@@ -41,9 +41,6 @@ Resources:
             AllowedOrigins:
               - 'https://shopshare.websaleem.com'
               - 'https://dev.shopshare.websaleem.com'
-              - 'https://dev.websaleem.com'
-              - 'http://localhost:3000'
-              - 'http://localhost:8081'
             MaxAge: 300
 
   # ───────── DynamoDB State Table ─────────
@@ -131,6 +128,11 @@ Resources:
                   - s3:GetObject
                   - s3:DeleteObject
                 Resource: !Sub arn:aws:s3:::${ShopShareUploadBucket}/*
+              - Sid: S3ListUploads
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${ShopShareUploadBucket}
               - Sid: Textract
                 Effect: Allow
                 Action:
@@ -151,20 +153,28 @@ Resources:
                 Effect: Allow
                 Action:
                   - bedrock:InvokeModel
-                Resource: '*'
+                # Only the configured model, plus the Nova family the APAC
+                # cross-region inference profile fans out to.
+                Resource:
+                  - !Sub "arn:aws:bedrock:*::foundation-model/${BedrockModelId}"
+                  - !Sub "arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/${BedrockModelId}"
+                  - "arn:aws:bedrock:*::foundation-model/amazon.nova-*"
               - Sid: CognitoAuth
                 Effect: Allow
                 Action:
                   - cognito-idp:GetUser
                   # Fix #8: Allow listing users for the share-bill feature
                   - cognito-idp:ListUsers
-                Resource: '*'
+                # This stack's own pool only, not every pool in the account.
+                Resource: !GetAtt ShopShareUserPool.Arn
               - Sid: SES
                 Effect: Allow
                 Action:
                   - ses:SendEmail
                   - ses:SendRawEmail
-                Resource: '*'
+                # Send only as the configured sender; `*` allowed sending as any
+                # identity verified in this account.
+                Resource: !Sub "arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/${SesFromEmail}"
 
   # ───────── Lambda Function ─────────
   ShopShareLambda:
@@ -186,7 +196,7 @@ Resources:
           # L-1: Pass USER_POOL_ID so Lambda has no hardcoded fallback
           USER_POOL_ID: !Ref ShopShareUserPool
           SES_FROM_EMAIL: !Ref SesFromEmail
-          ALLOWED_ORIGINS_EXTRA: 'https://shopshare.websaleem.com,https://dev.shopshare.websaleem.com,http://localhost:3000,http://localhost:8081'
+          ALLOWED_ORIGINS_EXTRA: 'https://shopshare.websaleem.com,https://dev.shopshare.websaleem.com'
       Code:
         ZipFile: |
           # placeholder; use aws cloudformation package or update-function-code to upload real code
@@ -204,9 +214,6 @@ Resources:
         AllowOrigins:
           - 'https://shopshare.websaleem.com'
           - 'https://dev.shopshare.websaleem.com'
-          - 'https://dev.websaleem.com'
-          - 'http://localhost:3000'
-          - 'http://localhost:8081'
         AllowMethods:
           - 'OPTIONS'
           - 'GET'
