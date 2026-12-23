@@ -13,12 +13,19 @@ if [[ -z "$BEDROCK_MODEL_ID" ]]; then
   exit 1
 fi
 
+# Only the dev stack accepts calls from localhost and dev.websaleem.com. Passed
+# explicitly on every deploy so a stack never keeps an earlier value.
+ALLOW_DEV_ORIGINS=false
+if [[ "$STACK_NAME" == *-dev ]]; then
+  ALLOW_DEV_ORIGINS=true
+fi
+
 # Deploy (no packaging step needed — the template uses inline ZipFile placeholder)
 aws cloudformation deploy \
   --template-file "$TEMPLATE" \
   --stack-name "$STACK_NAME" \
   --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
-  --parameter-overrides BedrockModelId="$BEDROCK_MODEL_ID"
+  --parameter-overrides BedrockModelId="$BEDROCK_MODEL_ID" AllowDevOrigins="$ALLOW_DEV_ORIGINS"
 
 # Output stack info
 aws cloudformation describe-stacks --stack-name "$STACK_NAME" --query "Stacks[0].Outputs" --output table

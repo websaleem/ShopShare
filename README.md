@@ -117,7 +117,7 @@ See [`backend/DEPLOY.md`](backend/DEPLOY.md) for the one-time setup and for depl
 cp website/config.example.js website/config.js
 ```
 
-The API only allows the two site origins through CORS, so a page served from `localhost` cannot call a deployed API.
+Use the dev stack's values. Its API also accepts calls from `http://localhost:3000`, `http://localhost:8081` and `https://dev.websaleem.com`. The production API only allows the two site origins through CORS, so a page served from `localhost` cannot call it.
 
 ## Mobile app
 

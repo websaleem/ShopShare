@@ -22,7 +22,7 @@ The backend is one CloudFormation stack, `infra/shopshare-backend.yml`. The webs
 | Resource | Notes |
 | --- | --- |
 | Lambda `shopshare-extract-<stack>` | Python 3.12, 512 MB, 120 s timeout, handler `extract.lambda_handler` |
-| API Gateway HTTP API | One `$default` route to the Lambda, protected by a Cognito JWT authorizer. CORS allows only `https://shopshare.websaleem.com` and `https://dev.shopshare.websaleem.com`. Throttled at 20 requests a second, burst 50 |
+| API Gateway HTTP API | One `$default` route to the Lambda, protected by a Cognito JWT authorizer. CORS allows only `https://shopshare.websaleem.com` and `https://dev.shopshare.websaleem.com`; stacks whose name ends in `-dev` also allow `https://dev.websaleem.com`, `http://localhost:3000` and `http://localhost:8081`. Throttled at 20 requests a second, burst 50 |
 | Cognito user pool and app client | Email as username, SRP sign-in, no client secret. Passwords: 8+ characters with upper case, lower case and a number |
 | DynamoDB table `shopshare-state-<stack>` | Keyed by `userId`, on-demand billing, encrypted, TTL on `ttl` for job and rate-limit records |
 | S3 bucket `shopshare-uploads-<account>-<region>` | Private. Objects expire after 3 days |
@@ -127,7 +127,7 @@ aws cloudfront create-invalidation --distribution-id <dist-id> --paths "/*"
 | Symptom | Likely cause |
 | --- | --- |
 | 401 from every `/api/*` call | No token, an expired token, or `config.js` holds the ids of a different user pool than the API's authorizer |
-| CORS error in the browser | The page is not served from one of the two allowed origins |
+| CORS error in the browser | The page is not served from an allowed origin. `localhost` works only against the dev stack |
 | 413 `File too large` | Receipt over 5 MB |
 | 429 | The per-user hourly limit was reached (30 extractions, 10 shares, 60 state calls) |
 | 500 or 502 on extract | Check the Lambda's CloudWatch logs; usually Bedrock model access is not enabled or the model id is wrong |
